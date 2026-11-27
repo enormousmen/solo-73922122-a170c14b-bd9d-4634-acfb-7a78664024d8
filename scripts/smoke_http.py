@@ -117,6 +117,54 @@ def main() -> None:
     assert node(state, "node-1")["state"] == "running"
     print("stale receipt fence OK:", held[0]["id"], released["handling"])
 
+    # Completion handoff: a targeted single finishes on the very tick it
+    # reaches its target while stopping for the preparing dual; the dual
+    # reserves the freed node and starts without any receipt for that node.
+    request("POST", "/api/reset", {})
+    a = request("POST", "/api/jobs", {"kind": "single", "pausable": True, "target_steps": 3})["job"]["id"]
+    b = request("POST", "/api/jobs", {"kind": "single", "pausable": True, "target_steps": 0})["job"]["id"]
+    request("POST", "/api/tick", {"count": 2})
+    dual = request("POST", "/api/jobs", {"kind": "dual", "target_steps": 0})["job"]["id"]
+    request("POST", "/api/tick", {"count": 1})
+    state = request("GET", "/api/state")["state"]
+    assert job(state, a)["status"] == "completed"
+    assert job(state, a)["step"] == 3
+    assert job(state, dual)["status"] == "running"
+    assert all(node(state, n)["state"] == "dual" for n in ("node-1", "node-2"))
+    assert not [r for r in state["receipts"] if r["job_id"] == a]
+    print("completion handoff OK:", a, "completed at step 3;", dual, "running on both nodes")
+
+    # Completion handoff + save-failure rollback: the reserved node freed by
+    # the completed single returns to the scheduling queue when the other
+    # node's valid save-failure receipt fails the dual start.
+    request("POST", "/api/reset", {})
+    a = request("POST", "/api/jobs", {"kind": "single", "pausable": True, "target_steps": 3})["job"]["id"]
+    b = request("POST", "/api/jobs", {"kind": "single", "pausable": True, "target_steps": 0})["job"]["id"]
+    request("POST", "/api/tick", {"count": 2})
+    request("POST", "/api/nodes/node-2/hold", {"hold": True})
+    request("POST", "/api/nodes/node-2/fail-save", {"enabled": True})
+    dual = request("POST", "/api/jobs", {"kind": "dual", "target_steps": 0})["job"]["id"]
+    request("POST", "/api/tick", {"count": 1})
+    state = request("GET", "/api/state")["state"]
+    assert job(state, a)["status"] == "completed"
+    assert job(state, dual)["status"] == "preparing"
+    assert node(state, "node-1")["state"] == "reserved"
+    held = [r for r in state["receipts"] if r["status"] == "held" and r["node_id"] == "node-2"]
+    assert len(held) == 1 and held[0]["kind"] == "save_failed"
+    released = request("POST", f"/api/receipts/{held[0]['id']}/release", {})["receipt"]
+    state = request("GET", "/api/state")["state"]
+    assert released["status"] == "applied"
+    assert job(state, dual)["status"] == "start_failed"
+    assert "node-2" in job(state, dual)["error"]
+    assert node(state, "node-1")["state"] == "idle"
+    assert node(state, "node-1")["job_id"] is None
+    assert job(state, a)["status"] == "completed"
+    assert job(state, b)["status"] == "running"
+    c = request("POST", "/api/jobs", {"kind": "single", "pausable": True, "target_steps": 0})["job"]["id"]
+    state = request("GET", "/api/state")["state"]
+    assert node(state, "node-1")["job_id"] == c
+    print("reserved-node release OK:", dual, "start_failed; node-1 returned to queue ->", c)
+
     print("SMOKE_HTTP_OK")
 
 

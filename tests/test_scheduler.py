@@ -165,6 +165,103 @@ class SchedulerRulesTest(unittest.TestCase):
         self.assertEqual(self.s.jobs[a["id"]].step, 4)
         self.assertEqual(self.s.jobs[b["id"]].step, 4)
 
+    def test_stopping_single_completes_on_target_tick_and_dual_reserves_node(self):
+        s = Scheduler(steps_per_tick=1, save_delay_ticks=2)
+        a = s.submit_job("single", pausable=True, target_steps=4)
+        b = s.submit_job("single", pausable=True, target_steps=0)
+        s.tick(2)
+        dual = s.submit_job("dual", target_steps=0)
+        self.assertEqual(s.jobs[a["id"]].status, "stopping")
+
+        s.tick(1)  # A=3, still saving
+        self.assertEqual(s.jobs[a["id"]].status, "stopping")
+        s.tick(1)  # A reaches 4 on the same tick its checkpoint was due
+
+        job_a = s.jobs[a["id"]]
+        self.assertEqual(job_a.status, "completed")
+        self.assertEqual(job_a.step, 4)
+        self.assertEqual(job_a.finished_tick, s.tick_count)
+        # The same-tick checkpoint request was fenced by the completion: no
+        # receipt for the completed job was ever generated.
+        self.assertFalse(any(r.job_id == a["id"] for r in s.receipts.values()))
+        # The preparing dual reserved the completion-freed node and started
+        # once the other node's checkpoint acknowledgement arrived.
+        self.assertEqual(s.jobs[dual["id"]].status, "running")
+        self.assertEqual(s.nodes["node-1"].job_id, dual["id"])
+        self.assertEqual(s.nodes["node-1"].state, "dual")
+        self.assertEqual(s.jobs[b["id"]].status, "paused")
+
+        s.tick(1)
+        self.assertEqual(s.jobs[a["id"]].step, 4)  # completed jobs never advance
+
+    def test_completion_with_held_save_failure_receipt_then_stale_release(self):
+        s = Scheduler(steps_per_tick=1, save_delay_ticks=1)
+        a = s.submit_job("single", pausable=True, target_steps=5)
+        b = s.submit_job("single", pausable=True, target_steps=0)
+        s.tick(2)
+        s.set_hold_receipts("node-1", True)
+        s.simulate_save_failure("node-1", True)
+        dual = s.submit_job("dual", target_steps=0)
+
+        s.tick(1)  # A=3, checkpoint fails -> save_failed held; B acked -> paused
+        self.assertEqual(s.jobs[a["id"]].status, "stopping")
+        s.tick(2)  # A keeps computing and reaches its target while stopping
+
+        job_a = s.jobs[a["id"]]
+        self.assertEqual(job_a.status, "completed")
+        self.assertEqual(job_a.step, 5)
+        self.assertEqual(s.jobs[dual["id"]].status, "running")
+
+        held = next(r for r in s.receipts.values() if r.status == "held")
+        self.assertEqual(held.kind, "save_failed")
+        self.assertEqual(held.node_id, "node-1")
+        released = s.release_receipt(held.id)
+
+        # Releasing the completed job's old receipt changes nothing.
+        self.assertEqual(released["status"], "stale")
+        self.assertEqual(s.jobs[a["id"]].status, "completed")
+        self.assertEqual(s.jobs[a["id"]].step, 5)
+        self.assertEqual(s.jobs[dual["id"]].status, "running")
+        self.assertEqual(s.nodes["node-1"].job_id, dual["id"])
+        self.assertEqual(s.nodes["node-1"].state, "dual")
+        self.assertEqual(s.jobs[b["id"]].status, "paused")
+
+    def test_valid_save_failure_from_other_node_fails_dual_and_releases_reserved_node(self):
+        s = Scheduler(steps_per_tick=1, save_delay_ticks=2)
+        a = s.submit_job("single", pausable=True, target_steps=2)
+        b = s.submit_job("single", pausable=True, target_steps=0)
+        s.tick(2)  # A completes; node-1 idles
+        self.assertEqual(s.jobs[a["id"]].status, "completed")
+
+        s.set_hold_receipts("node-2", True)
+        s.simulate_save_failure("node-2", True)
+        dual = s.submit_job("dual", target_steps=0)
+        s.tick(2)  # node-1 reserved; node-2 save failure receipt held
+
+        self.assertEqual(s.jobs[dual["id"]].status, "preparing")
+        self.assertEqual(s.nodes["node-1"].state, "reserved")
+        self.assertEqual(s.nodes["node-1"].job_id, dual["id"])
+
+        held = next(r for r in s.receipts.values() if r.status == "held")
+        self.assertEqual(held.kind, "save_failed")
+        released = s.release_receipt(held.id)
+
+        # The valid failure receipt from the other node still fails the start.
+        self.assertEqual(released["status"], "applied")
+        self.assertEqual(s.jobs[dual["id"]].status, "start_failed")
+        self.assertIn("node-2", s.jobs[dual["id"]].error)
+        # The reserved node is returned to the scheduling queue; the completed
+        # single is not resumed; the unfinished single keeps running.
+        self.assertEqual(s.nodes["node-1"].state, "idle")
+        self.assertIsNone(s.nodes["node-1"].job_id)
+        self.assertEqual(s.jobs[a["id"]].status, "completed")
+        self.assertEqual(s.jobs[b["id"]].status, "running")
+
+        c = s.submit_job("single", pausable=True, target_steps=0)
+        self.assertEqual(s.jobs[c["id"]].status, "running")
+        self.assertEqual(s.nodes["node-1"].job_id, c["id"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

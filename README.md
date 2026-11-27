@@ -57,7 +57,10 @@ python scripts/smoke_http.py
     - 运行中的单机单由用户显式结束并注销节点租约，旧回执随后会被 epoch 围栏拒绝；
     - 暂停单结束后不再续跑；
     - 准备中/运行中的双机单结束后，撤销未完成的保存请求，并让已暂停单机单从保存点续跑。
-13. **可观测页面/API**：节点归属、当前步数、保存点、epoch、暂扣/失败标记、任务进度、队列、回执处理结果和事件日志均可见；页面在非填写状态下约每 4 秒自动刷新，填写表单时会暂停刷新。
+13. **完工交接**：还在计算（含等待保存停算回执的 `stopping` 状态）且设了目标步数的单机单，达到目标的当拍就完工，最终步数恰为目标值。即使同拍该保存（保存请求被完工围栏撤销，不再生成回执），或此前的保存失败回执仍被暂扣，也不影响完工。完工释放的节点变为空闲，准备中的双机单可以预留它；仍被单机单占用的节点照旧凭保存并停算确认收回，两台都腾出才一起开工。
+14. **完工后的旧回执**：放行已完工单机单的旧回执（保存成功或保存失败）会被 epoch/归属/状态围栏拒绝为 `stale`，不改动完工状态、双机开工结果或节点归属；已完工的单不再续跑。
+15. **启动失败时交还预留节点**：任一节点的有效保存失败回执仍令双机单 `start_failed`；已暂停单续跑、未完工单继续，而完工释放后被预留、没有暂停单可接回的节点会解除预留、交还调度队列，后续排队的单机单可立即上机。
+16. **可观测页面/API**：节点归属、当前步数、保存点、epoch、暂扣/失败标记、任务进度、队列、回执处理结果和事件日志均可见；页面在非填写状态下约每 4 秒自动刷新，填写表单时会暂停刷新。
 
 ## 主要 HTTP API
 
@@ -98,26 +101,34 @@ python3 -m py_compile app.py scheduler_core.py scripts/smoke_http.py
 python3 -m unittest discover -s tests -v
 ```
 
-结果：8 个调度规则测试全部通过，覆盖遮挡回填及阻挡者结束后的检查点切换、双机齐机启动、保存失败后续跑、暂扣阻塞、旧回执拒绝、结束任务围栏和双机完成后续跑。
+结果：11 个调度规则测试全部通过。除原有的遮挡回填、检查点切换、齐机启动、失败续跑、暂扣阻塞、旧回执拒绝、结束围栏和双机完成续跑外，新增三条完工交接回归：
 
-另用临时安装的 Flask 3.1.3 启动真实 HTTP 服务并运行 `scripts/smoke_http.py`，关键实际输出为：
+- `test_stopping_single_completes_on_target_tick_and_dual_reserves_node`：`stopping` 中的单机单在达标当拍完工（最终步数=目标值），同拍到期的保存请求被围栏撤销、不生成回执，完工释放的节点被准备中的双机单预留并齐机开工；
+- `test_completion_with_held_save_failure_receipt_then_stale_release`：此前的保存失败回执仍被暂扣时照常完工；双机开工后放行该旧回执被判 `stale`，完工状态、双机开工结果与节点归属均不变；
+- `test_valid_save_failure_from_other_node_fails_dual_and_releases_reserved_node`：另一节点的有效保存失败回执仍令双机单 `start_failed`，完工释放的预留节点交还调度队列，已完工单不续跑，新排队单机单随即上机。
+
+另用 Flask 3.1.3 启动真实 HTTP 服务（`SCHEDULER_BACKGROUND=0 SAVE_DELAY_TICKS=1 STEPS_PER_TICK=1`）运行 `scripts/smoke_http.py`，关键实际输出为：
 
 ```text
-[dual-start] D-003 running nodes= ['node-1', 'node-2']
-[paused] S-001 paused checkpoint= 3 S-002 paused checkpoint= 3
-[after-dual-end] S-001 running step= 3 S-002 running step= 3
-[start-failure] D-003 start_failed 节点 node-2 保存失败
-[resume-after-failure] S-001 running step= 3 resumes= 1 ; S-002 running step= 3
-[one-tick-later] S-001 step= 4 ; S-002 step= 4
-[stale-receipt] R-0001 stale node-1-owner= 可暂停单机单 S-001
-HTTP_TRIAL_OK
+dual start OK: D-003 checkpoints: 3
+resume after dual end OK: 3 3
+save-failure resume OK: 节点 node-2 保存失败 next steps: 4
+stale receipt fence OK: R-0001 拒绝：epoch=2（当前 3），回执任务=S-001，当前归属=S-001
+completion handoff OK: S-001 completed at step 3; D-003 running on both nodes
+reserved-node release OK: D-003 start_failed; node-1 returned to queue -> S-004
+SMOKE_HTTP_OK
 ```
+
+并用现有网页（HTML 表单路由）实跑两条链路：
+
+- **开工成功**：提交目标 3 步的可暂停单机单 + 持续单机单，提交双机单后推进 tick，页面显示 `S-001 已完成`、`D-003 双机训练中`；
+- **保存失败回退**：node-2 暂扣回执并模拟保存失败，双机单准备期间 S-001 完工、node-1 被预留；放行保存失败回执后页面显示 `D-003 启动失败`、`S-001 已完成`（未续跑）、`S-002 训练中`、node-1 归属“无主 / 空闲”。
 
 同时验证了 `/` 返回 200、关键中文控件存在、HTML 表单 POST 返回 302、`/static/style.css` 返回 200，并用 PyYAML 解析 `docker-compose.yml` 通过。
 
 ## 未完成 / 环境限制
 
-- 当前交付环境没有 `docker` / `docker compose` 可执行程序和 Docker daemon，因此**未能在这里实际执行 `docker compose up --build`**；已提供标准 `python:3.11-slim` 镜像和 Compose 健康检查，并完成 YAML 语法解析。
+- 当前交付环境没有 `docker` / `docker compose` 可执行程序和 Docker daemon，因此**未能在这里实际执行 `docker compose up --build`**；已提供标准 `python:3.11-slim` 镜像和 Compose 健康检查，并完成 YAML 语法解析。镜像构建与页面冒烟已在本地 Python + Flask 3.1.3 上等价跑通（见上节）。
 - 节点是进程内确定性模拟，不是真实 GPU/NCCL/SSH 训练进程；“保存”和“停算”由 tick 推进。
 - 状态保存在内存中，容器重启会清空演示数据；没有登录鉴权和多用户协作锁。
 - 为避免演示状态无限增长，事件和旧回执只保留最近一部分。

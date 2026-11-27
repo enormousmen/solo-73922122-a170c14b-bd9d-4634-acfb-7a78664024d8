@@ -417,9 +417,19 @@ class Scheduler:
                 node.step = job.step
                 node.last_step = job.step
 
-            if job.status == "running" and job.target_steps > 0 and job.step >= job.target_steps:
+            # 完工交接：还在计算（含等待保存停算回执的 stopping）且设了目标的
+            # 单机单，达到目标的当拍就完工，最终步数恰为目标值。即使同拍该保存
+            # （保存请求随后被完工围栏撤销，不再生成回执），或此前的保存失败
+            # 回执仍被暂扣，也不影响完工；被暂扣的旧回执放行时会被 epoch 围栏
+            # 拒绝，不会改动完工状态、双机开工结果或节点归属。
+            if (
+                job.status in {"running", "stopping"}
+                and job.target_steps > 0
+                and job.step >= job.target_steps
+            ):
                 job.step = job.target_steps
                 node.step = job.step
+                node.last_step = job.step
                 self._complete_single(job, "单机训练到达目标步数")
 
         for job in finished_duals:
@@ -799,6 +809,25 @@ class Scheduler:
         for job in list(self.jobs.values()):
             if job.paused_for_dual == dual.id and job.status == "paused":
                 self._resume_single(job, f"双机单 {dual.id} 启动失败，从保存点续跑")
+
+        # Nodes already reserved for this dual without a paused owner — e.g.
+        # freed by a single that completed while stopping — have no job to
+        # take them back. Return them to the scheduling pool so queued
+        # singles can be dispatched again. Completed singles never resume.
+        for node in self.nodes.values():
+            if node.state == "reserved" and node.job_id == dual.id:
+                node.active_epoch += 1
+                node.job_id = None
+                node.state = "idle"
+                node.sim_status = "idle"
+                node.pending = None
+                node.last_message = "双机开工失败，预留节点已交还调度队列"
+                self.log(
+                    f"节点 {node.id} 随双机单 {dual.id} 启动失败解除预留，交还调度队列",
+                    level="warn",
+                    job_id=dual.id,
+                    node_id=node.id,
+                )
 
         # For nodes whose checkpoint acknowledgement was still withheld or not
         # yet processed, do not claim the node was reclaimed. Fence the old
